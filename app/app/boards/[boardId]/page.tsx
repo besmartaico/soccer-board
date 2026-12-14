@@ -194,6 +194,7 @@ export default function BoardPage() {
         {canEdit&&<button onClick={saveBoard} disabled={saving} style={tb(dirty,"#1d4ed8")}>{saving?"Saving…":dirty?"● Save":"✓ Saved"}</button>}
         {canEdit&&<button onClick={()=>setEditMode(m=>!m)} style={tb(editMode,"#dc2626")}>{editMode?"✏ Editing":"✏ Edit"}</button>}
         <button onClick={()=>{loadBoard();if(googleConfig)loadPlayers();}} style={tb(false)}>↻</button>
+        <button onClick={()=>setTool(t=>t==="snip"?"pointer":"snip")} title="Drag a box on the board to print just that part, without the background" style={tb(tool==="snip","#b45309")}>✂ Print area</button>
         <div style={{width:1,height:18,background:BORDER,flexShrink:0,margin:"0 2px"}}/>
         {editMode&&!objectsLocked&&<>
           <button onClick={()=>setTool(t=>t==="select"?"pointer":"select")} style={tb(tool==="select")}>⬚ Sel</button>

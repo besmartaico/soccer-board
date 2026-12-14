@@ -7,7 +7,14 @@ export type PlayerPayload = {
   notes?: string; pictureUrl?: string;
 };
 export type PlacedPlayer = { id: string; x: number; y: number; w?: number; h?: number; player: PlayerPayload; };
-export type BoardTool = "pointer" | "select" | "lane" | "text" | "note" | "token" | "ball";
+export type BoardTool = "pointer" | "select" | "lane" | "text" | "note" | "token" | "ball" | "snip";
+type Rect = { x: number; y: number; w: number; h: number };
+function rectFrom(a: {x:number;y:number}, b: {x:number;y:number}): Rect {
+  return { x: Math.min(a.x,b.x), y: Math.min(a.y,b.y), w: Math.abs(a.x-b.x), h: Math.abs(a.y-b.y) };
+}
+function intersects(a: Rect, b: Rect) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
 export type BoardObject = {
   id: string;
   kind: "lane" | "text" | "note" | "token" | "ball";
@@ -80,6 +87,14 @@ export default function HtmlBoard({
 
   const [editingObjId, setEditingObjId] = useState<string|null>(null);
   const [selectedIds, setSelectedIds]   = useState<Set<string>>(new Set());
+  // Drag-to-select box (Sel tool) and the "print area" box (Snip tool), in board coords.
+  const [marquee, setMarquee] = useState<Rect|null>(null);
+  const marqueeRef = useRef(marquee); marqueeRef.current = marquee;
+  const marqueeStart = useRef<{x:number;y:number}|null>(null);
+  const [snip, setSnip] = useState<Rect|null>(null);
+  const snipRef = useRef(snip); snipRef.current = snip;
+  const snipStart = useRef<{x:number;y:number}|null>(null);
+  const [stackGap, setStackGap] = useState(12);
   const [bgSizeLocal, setBgSizeLocal] = useState({w:1400,h:900});
   const [bgLockedLocal, setBgLockedLocal] = useState(false);
   const bgSize   = bgSizeProp   ?? bgSizeLocal;
@@ -154,10 +169,111 @@ export default function HtmlBoard({
     return()=>window.removeEventListener("keydown",onKey);
   },[editMode,objectsLocked,selectedIds,placed,objects]);
 
+  // ── Align / distribute the selection ──────────────────────────────────────
+  // Every selected card and object as a rect (players fall back to the
+  // card-size defaults when they have no size of their own).
+  function itemRects(){
+    const r: {id:string; x:number; y:number; w:number; h:number}[] = [];
+    for(const pp of placed) r.push({id:pp.id, x:pp.x, y:pp.y, w:pp.w??cardSize.w, h:pp.h??cardSize.h});
+    for(const o of objects) r.push({id:o.id, x:o.x, y:o.y, w:o.w, h:o.h});
+    return r;
+  }
+  function applyPositions(pos: Record<string,{x:number;y:number}>){
+    if(placed.some(p=>pos[p.id]))  onPlacedChange(placed.map(p=>pos[p.id]?{...p,...pos[p.id]}:p));
+    if(objects.some(o=>pos[o.id])) onObjectsChange(objects.map(o=>pos[o.id]?{...o,...pos[o.id]}:o));
+  }
+  type ArrangeOp = "left"|"hcenter"|"right"|"top"|"vcenter"|"bottom"|"hspace"|"vspace"|"row"|"column";
+  function arrange(op: ArrangeOp){
+    const sel=itemRects().filter(r=>selectedIds.has(r.id));
+    if(sel.length<2) return;
+    const minX=Math.min(...sel.map(r=>r.x)), maxR=Math.max(...sel.map(r=>r.x+r.w));
+    const minY=Math.min(...sel.map(r=>r.y)), maxB=Math.max(...sel.map(r=>r.y+r.h));
+    const pos: Record<string,{x:number;y:number}>={};
+    const set=(r:{id:string}, x:number, y:number)=>{ pos[r.id]={x:Math.round(x), y:Math.round(y)}; };
+    switch(op){
+      case "left":    sel.forEach(r=>set(r,minX,r.y)); break;
+      case "hcenter": { const c=(minX+maxR)/2; sel.forEach(r=>set(r,c-r.w/2,r.y)); break; }
+      case "right":   sel.forEach(r=>set(r,maxR-r.w,r.y)); break;
+      case "top":     sel.forEach(r=>set(r,r.x,minY)); break;
+      case "vcenter": { const c=(minY+maxB)/2; sel.forEach(r=>set(r,r.x,c-r.h/2)); break; }
+      case "bottom":  sel.forEach(r=>set(r,r.x,maxB-r.h)); break;
+      // Even spacing: the outermost two stay put, the rest spread between them.
+      case "hspace": { const s=[...sel].sort((a,b)=>a.x-b.x); const g=(maxR-minX-s.reduce((n,r)=>n+r.w,0))/(s.length-1); let x=minX; s.forEach(r=>{set(r,x,r.y); x+=r.w+g;}); break; }
+      case "vspace": { const s=[...sel].sort((a,b)=>a.y-b.y); const g=(maxB-minY-s.reduce((n,r)=>n+r.h,0))/(s.length-1); let y=minY; s.forEach(r=>{set(r,r.x,y); y+=r.h+g;}); break; }
+      // Row / column: tidy into one line with a fixed gap, keeping the current order.
+      case "row":    { const s=[...sel].sort((a,b)=>a.x-b.x||a.y-b.y); let x=minX; s.forEach(r=>{set(r,x,minY); x+=r.w+stackGap;}); break; }
+      case "column": { const s=[...sel].sort((a,b)=>a.y-b.y||a.x-b.x); let y=minY; s.forEach(r=>{set(r,minX,y); y+=r.h+stackGap;}); break; }
+    }
+    applyPositions(pos);
+  }
+
+  // ── Print a region without the background ─────────────────────────────────
+  // Clones the board DOM, drops the background image / grid dots and the
+  // editing chrome, crops to the box the user dragged, and opens it in a
+  // new tab on white that fits one Letter page, then prints. Player
+  // photos and card colours stay; only the board background goes.
+  function openSnipPrint(rect: Rect){
+    const src=canvasRef.current; if(!src) return;
+    const clone=src.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('[data-print="skip"]').forEach(n=>n.remove());
+    clone.querySelectorAll<HTMLElement>('[data-kind="text"]').forEach(n=>{ n.style.color="#111827"; n.style.textShadow="none"; });
+    clone.querySelectorAll<HTMLElement>('*').forEach(el=>{ if(el.style.outline) el.style.outline="none"; });
+    // A field being edited prints as its text.
+    clone.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input,textarea').forEach(el=>{
+      const span=document.createElement('span'); span.textContent=el.value; span.setAttribute('style', el.getAttribute('style')||''); el.replaceWith(span);
+    });
+    clone.style.left=`${-rect.x}px`; clone.style.top=`${-rect.y}px`; clone.style.transform="none";
+    const wrap=document.createElement('div');
+    wrap.id='snip';
+    wrap.style.cssText=`position:relative;width:${Math.round(rect.w)}px;height:${Math.round(rect.h)}px;overflow:hidden;background:#fff;`;
+    wrap.appendChild(clone);
+
+    const landscape=rect.w>rect.h;
+    const margin=0.4*96;                                  // 0.4in each side
+    const pw=(landscape?11:8.5)*96-2*margin, ph=(landscape?8.5:11)*96-2*margin;   // Letter
+    const s=Math.min(1, pw/rect.w, ph/rect.h);
+    const win=window.open('', '_blank');
+    if(!win){ alert('The browser blocked the print tab. Allow pop-ups for this site and try again.'); return; }
+    win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Board print</title><base href="${location.origin}/">
+<style>
+  @page{size:${landscape?'landscape':'portrait'};margin:0.4in}
+  html,body{margin:0;background:#fff;color:#111;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}
+  .bar{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#161b27;color:#94a3b8;font-size:13px}
+  .bar button{padding:6px 14px;border-radius:6px;border:1px solid #2a3040;background:#7f1630;color:#fff;cursor:pointer;font-weight:600;font-size:13px}
+  .bar button.ghost{background:transparent;color:#94a3b8}
+  #stage{padding:16px}
+  #snip{zoom:${s}}
+  @media print{.no-print{display:none!important}#stage{padding:0}}
+</style></head><body>
+<div class="bar no-print"><button onclick="window.print()">🖨 Print</button><button class="ghost" onclick="window.close()">Close</button><span>Background removed · fits one ${landscape?'landscape':'portrait'} Letter page at ${Math.round(s*100)}%</span></div>
+<div id="stage"></div>
+</body></html>`);
+    win.document.close();
+    const stage=win.document.getElementById('stage'); if(!stage) return;
+    stage.appendChild(win.document.importNode(wrap, true));
+    const imgs=Array.from(stage.querySelectorAll('img'));
+    Promise.all(imgs.map(i=>i.complete?Promise.resolve():new Promise<void>(res=>{ i.onload=()=>res(); i.onerror=()=>res(); })))
+      .then(()=>setTimeout(()=>{ try{ win.focus(); win.print(); }catch{} }, 300));
+  }
+
   // ── Canvas pointer events ─────────────────────────────────────────────────
   function onCanvasPointerDown(e:React.PointerEvent){
     if(e.button===2) return;
-    const target=e.target as HTMLElement;
+    // Snip tool (any mode): drag a box to print.
+    if(tool==="snip"){
+      const pos=clientToCanvas(e.clientX,e.clientY);
+      snipStart.current=pos; setSnip({x:pos.x,y:pos.y,w:0,h:0});
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      return;
+    }
+    // Sel tool: drag a box to select everything inside it.
+    if(editMode&&!objectsLocked&&tool==="select"){
+      const pos=clientToCanvas(e.clientX,e.clientY);
+      marqueeStart.current=pos; setMarquee({x:pos.x,y:pos.y,w:0,h:0});
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      return;
+    }
     if(true){ /* always pan when canvas pointerdown reaches here; descendants stopPropagation if they handle it */
       if(editMode&&!objectsLocked&&tool!=="pointer"&&tool!=="select"){
         const pos=clientToCanvas(e.clientX,e.clientY);
@@ -177,6 +293,8 @@ export default function HtmlBoard({
     }
   }
   function onCanvasPointerMove(e:React.PointerEvent){
+    if(snipStart.current){ setSnip(rectFrom(snipStart.current, clientToCanvas(e.clientX,e.clientY))); return; }
+    if(marqueeStart.current){ setMarquee(rectFrom(marqueeStart.current, clientToCanvas(e.clientX,e.clientY))); return; }
     if(isPanning.current){
       setPan({x:panStart.current.px+(e.clientX-panStart.current.x),y:panStart.current.py+(e.clientY-panStart.current.y)});
       return;
@@ -214,7 +332,21 @@ export default function HtmlBoard({
       return;
     }
   }
-  function onCanvasPointerUp(){
+  function onCanvasPointerUp(e?:React.PointerEvent){
+    if(snipStart.current){
+      const r=snipRef.current; snipStart.current=null; setSnip(null);
+      onToolChange("pointer");
+      if(r&&r.w>20&&r.h>20) openSnipPrint(r);
+      return;
+    }
+    if(marqueeStart.current){
+      const r=marqueeRef.current; marqueeStart.current=null; setMarquee(null);
+      if(r&&(r.w>4||r.h>4)){
+        const ids=itemRects().filter(it=>intersects(it,r)).map(it=>it.id);
+        setSelectedIds(prev=>e?.shiftKey?new Set([...prev,...ids]):new Set(ids));
+      } else setSelectedIds(new Set());   // a plain click on empty board clears
+      return;
+    }
     isPanning.current=false;
     movingPlayer.current=null;
     movingObj.current=null;
@@ -262,17 +394,23 @@ export default function HtmlBoard({
   // ── Shared UI helpers ─────────────────────────────────────────────────────
   const delBtn=(id:string,isObj=true)=>editMode&&!objectsLocked?(
     <button onPointerDown={e=>e.stopPropagation()} onClick={()=>isObj?onObjectsChange(objects.filter(o=>o.id!==id)):onPlacedChange(placed.filter(p=>p.id!==id))}
+      data-print="skip"
       style={{position:"absolute",top:-7,right:-7,width:18,height:18,borderRadius:"50%",background:"#ef4444",border:"none",color:"#fff",fontSize:10,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",zIndex:20,lineHeight:1,fontWeight:700}}>✕</button>
   ):null;
 
   // Resize handle — shared for all resizable objects
   const resizeHandle=(obj:BoardObject)=>editMode&&!objectsLocked?(
-    <div onPointerDown={e=>onObjResizePointerDown(e,obj)}
+    <div onPointerDown={e=>onObjResizePointerDown(e,obj)} data-print="skip"
       style={{position:"absolute",bottom:0,right:0,width:14,height:14,cursor:"se-resize",background:"rgba(255,255,255,0.3)",borderRadius:"2px 0 4px 0",zIndex:20}}/>
   ):null;
 
-  const cursor=!editMode?"grab":objectsLocked?"default":
-    (tool==="lane"||tool==="text"||tool==="note"||tool==="token"||tool==="ball")?"crosshair":"grab";
+  const cursor=tool==="snip"?"crosshair":!editMode?"grab":objectsLocked?"default":
+    (tool==="lane"||tool==="text"||tool==="note"||tool==="token"||tool==="ball"||tool==="select")?"crosshair":"grab";
+  const ab=(op:ArrangeOp,label:string,title:string)=>(
+    <button key={op} title={title} onClick={()=>arrange(op)}
+      style={{padding:"3px 7px",background:MID,border:"1px solid #2a3040",borderRadius:5,color:"#e2e8f0",fontSize:11,cursor:"pointer",whiteSpace:"nowrap"}}>{label}</button>
+  );
+  const sep=(k:string)=><span key={k} style={{width:1,height:16,background:"#2a3040",margin:"0 2px"}}/>;
 
   return (
     <div style={{width:"100%",height:"100%",display:"flex",flexDirection:"column",background:DARK,overflow:"hidden"}}>
@@ -298,15 +436,48 @@ export default function HtmlBoard({
         onPointerUp={onCanvasPointerUp} onPointerCancel={onCanvasPointerUp}
         onDragOver={onCanvasDragOver} onDrop={onCanvasDrop}>
 
+        {/* ── Align / distribute bar (two or more selected) ── */}
+        {editMode&&!objectsLocked&&selectedIds.size>=2&&(
+          <div onPointerDown={e=>e.stopPropagation()}
+            style={{position:"absolute",top:8,left:"50%",transform:"translateX(-50%)",zIndex:60,display:"flex",alignItems:"center",gap:4,flexWrap:"wrap",justifyContent:"center",
+              maxWidth:"calc(100% - 24px)",padding:"5px 8px",background:"rgba(22,27,39,0.97)",border:"1px solid #2a3040",borderRadius:8,boxShadow:"0 6px 20px rgba(0,0,0,0.5)"}}>
+            <span style={{color:"#64748b",fontSize:10,whiteSpace:"nowrap"}}>{selectedIds.size} selected</span>
+            {sep("a")}
+            {ab("left","⇤ Left","Align left edges")}{ab("hcenter","⇹ Center","Align centres on a vertical line")}{ab("right","⇥ Right","Align right edges")}
+            {sep("b")}
+            {ab("top","⤒ Top","Align top edges")}{ab("vcenter","⇳ Middle","Align middles on a horizontal line")}{ab("bottom","⤓ Bottom","Align bottom edges")}
+            {sep("c")}
+            {ab("hspace","↔ Even","Even spacing left to right (outer two stay)")}{ab("vspace","↕ Even","Even spacing top to bottom (outer two stay)")}
+            {sep("d")}
+            {ab("row","→ Row","Line up left to right with the gap below")}{ab("column","↓ Column","Stack top to bottom with the gap below")}
+            <label title="Gap between items for Row / Column" style={{display:"flex",alignItems:"center",gap:3,color:"#64748b",fontSize:10}}>gap
+              <input type="number" min={0} max={400} value={stackGap} onChange={e=>setStackGap(Math.max(0,Math.min(400,+e.target.value||0)))}
+                style={{width:44,padding:"2px 4px",background:DARK,border:"1px solid #2a3040",borderRadius:4,color:"#e2e8f0",fontSize:11}}/>
+            </label>
+            <button onClick={()=>setSelectedIds(new Set())} title="Clear selection"
+              style={{padding:"3px 7px",background:"transparent",border:"1px solid #2a3040",borderRadius:5,color:"#64748b",fontSize:11,cursor:"pointer"}}>✕</button>
+          </div>
+        )}
+        {tool==="snip"&&(
+          <div style={{position:"absolute",top:8,left:"50%",transform:"translateX(-50%)",zIndex:60,padding:"6px 12px",background:"rgba(180,83,9,0.95)",color:"#fff",borderRadius:8,fontSize:12,fontWeight:600,pointerEvents:"none",whiteSpace:"nowrap"}}>
+            ✂ Drag a box around what you want to print
+          </div>
+        )}
+        {editMode&&!objectsLocked&&tool==="select"&&selectedIds.size<2&&(
+          <div style={{position:"absolute",top:8,left:"50%",transform:"translateX(-50%)",zIndex:60,padding:"5px 10px",background:"rgba(22,27,39,0.9)",color:"#94a3b8",border:"1px solid #2a3040",borderRadius:8,fontSize:11,pointerEvents:"none",whiteSpace:"nowrap"}}>
+            Drag a box or click items to select · Shift+drag adds
+          </div>
+        )}
+
         <div ref={canvasRef} style={{position:"absolute",left:pan.x,top:pan.y,width:canvasWidth,height:canvasHeight,
           transform:`scale(${zoom})`,transformOrigin:"0 0"}}>
 
           {/* Grid dots */}
-          {!backgroundUrl&&<div style={{position:"absolute",inset:0,backgroundImage:"radial-gradient(circle,#2a3040 1px,transparent 1px)",backgroundSize:"40px 40px",zIndex:0}}/>}
+          {!backgroundUrl&&<div data-print="skip" style={{position:"absolute",inset:0,backgroundImage:"radial-gradient(circle,#2a3040 1px,transparent 1px)",backgroundSize:"40px 40px",zIndex:0}}/>}
 
           {/* Background image with resize handle */}
           {backgroundUrl&&(
-            <div style={{position:"absolute",left:0,top:0,width:bgSize.w,height:bgSize.h,zIndex:0,overflow:"hidden"}}>
+            <div data-print="skip" style={{position:"absolute",left:0,top:0,width:bgSize.w,height:bgSize.h,zIndex:0,overflow:"hidden"}}>
               <img src={backgroundUrl} alt="" style={{width:"100%",height:"100%",objectFit:"fill",display:"block",pointerEvents:"none",userSelect:"none"}}/>
               {editMode&&(
                 <>
@@ -361,7 +532,7 @@ export default function HtmlBoard({
             );
 
             if(obj.kind==="text") return(
-              <div key={obj.id} style={{...base,cursor:editMode&&!objectsLocked?"move":"default",zIndex:6,minWidth:40}}
+              <div key={obj.id} data-kind="text" style={{...base,cursor:editMode&&!objectsLocked?"move":"default",zIndex:6,minWidth:40}}
                 onPointerDown={e=>onObjPointerDown(e,obj)} onDoubleClick={()=>editMode&&!objectsLocked&&setEditingObjId(obj.id)}>
                 {editingObjId===obj.id
                   ?<input autoFocus defaultValue={obj.text} onBlur={e=>{onObjectsChange(objects.map(o=>o.id===obj.id?{...o,text:e.target.value}:o));setEditingObjId(null);}} style={{background:"transparent",border:"none",outline:"none",color:"#fff",fontWeight:700,fontSize:15,padding:0,width:"100%"}}/>
@@ -392,7 +563,7 @@ export default function HtmlBoard({
                 {delBtn(obj.id)}
                 {/* Token resize handle at bottom-right */}
                 {editMode&&!objectsLocked&&(
-                  <div onPointerDown={e=>onObjResizePointerDown(e,obj)}
+                  <div onPointerDown={e=>onObjResizePointerDown(e,obj)} data-print="skip"
                     style={{position:"absolute",bottom:-1,right:-1,width:14,height:14,cursor:"se-resize",background:"rgba(255,255,255,0.4)",borderRadius:"50%",zIndex:20}}/>
                 )}
               </div>
@@ -405,7 +576,7 @@ export default function HtmlBoard({
                 {delBtn(obj.id)}
                 {/* Ball resize handle */}
                 {editMode&&!objectsLocked&&(
-                  <div onPointerDown={e=>onObjResizePointerDown(e,obj)}
+                  <div onPointerDown={e=>onObjResizePointerDown(e,obj)} data-print="skip"
                     style={{position:"absolute",bottom:-1,right:-1,width:14,height:14,cursor:"se-resize",background:"rgba(255,255,255,0.4)",borderRadius:"50%",zIndex:20}}/>
                 )}
               </div>
@@ -523,7 +694,7 @@ export default function HtmlBoard({
 
                 {/* Delete button */}
                 {editMode&&!objectsLocked&&(
-                  <button onPointerDown={e=>e.stopPropagation()}
+                  <button onPointerDown={e=>e.stopPropagation()} data-print="skip"
                     onClick={e=>{e.stopPropagation();onPlacedChange(placed.filter(p=>p.id!==pp.id));}}
                     style={{position:"absolute",top:-7,right:-7,width:20,height:20,borderRadius:"50%",
                       background:"#ef4444",border:"2px solid #fff",color:"#fff",fontSize:11,
@@ -533,6 +704,7 @@ export default function HtmlBoard({
                 {/* Resize handle */}
                 {editMode&&!objectsLocked&&(
                   <div
+                    data-print="skip"
                     onPointerDown={e=>{
                       e.stopPropagation();
                       const pos=clientToCanvas(e.clientX,e.clientY);
@@ -555,6 +727,10 @@ export default function HtmlBoard({
               </div>
             );
           })}
+
+          {/* Drag boxes: select (blue) and print area (amber) */}
+          {marquee&&<div data-print="skip" style={{position:"absolute",left:marquee.x,top:marquee.y,width:marquee.w,height:marquee.h,border:"1.5px dashed #60a5fa",background:"rgba(96,165,250,0.12)",zIndex:100,pointerEvents:"none"}}/>}
+          {snip&&<div data-print="skip" style={{position:"absolute",left:snip.x,top:snip.y,width:snip.w,height:snip.h,border:"2px dashed #f59e0b",background:"rgba(245,158,11,0.10)",zIndex:100,pointerEvents:"none"}}/>}
         </div>
       </div>
     </div>

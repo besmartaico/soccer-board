@@ -157,6 +157,8 @@ export default function SharePage({ params }: { params: Promise<{ token: string 
         <span className="text-xl font-bold mr-2 truncate max-w-xs">{label}</span>
         <span className="text-xs text-gray-400 border border-dark-600 rounded px-2 py-0.5 mr-2">{saving ? "Saving…" : "Saved"}</span>
         <button onClick={() => fetchBoard(token, sharePassword)} className="border border-dark-600 rounded px-3 py-1 text-sm hover:bg-dark-700">Reload</button>
+        <button onClick={() => setTool(t => t === "snip" ? "select" : "snip")} title="Drag a box on the board to print just that part, without the background"
+          className={`border rounded px-3 py-1 text-sm ${tool === "snip" ? "bg-yellow-600 border-yellow-500" : "border-dark-600 hover:bg-dark-700"}`}>✂ Print area</button>
         {editMode && (
           <>
             {(["select","lane","text","note"] as BoardTool[]).map(t => (
